@@ -44,15 +44,16 @@ switch_control.value = True
 i2c = busio.I2C(board.SCL, board.SDA)
 
 # INITIALIZE SENSORS
-# LIGHT SENSOR (VEML7700). only used for auto brightness, so the lamp still works without it
+# LIGHT SENSOR (VEML7700). Only required when auto_brightness is on (checked after SETTINGS)
 try:
     light_sensor = adafruit_veml7700.VEML7700(i2c)
     light_sensor.light_integration_time = adafruit_veml7700.VEML7700.ALS_100MS
-except (OSError, ValueError) as e:
+except (OSError, ValueError, RuntimeError) as e:
     light_sensor = None
-    print(f"Light sensor not found, auto brightness disabled: {e}")
+    light_sensor_error = e
+    print(f"Light sensor not found: {e}")
 
-# TMP75 Temperature sensor
+# TMP75 Temperature sensor. Always required; an initialization error stops startup with the LED off
 temp_sensor = TMP75(i2c)
 
 
@@ -99,6 +100,10 @@ TEMP_READ_ATTEMPTS = 3 # a reading that still fails after this many tries is tre
 power_button_raw.threshold = 20000
 increase_button_raw.threshold = 20000
 decrease_button_raw.threshold = 20000
+
+# STARTUP CHECK: auto brightness can't work without the light sensor, so stop with the LED off
+if auto_brightness and light_sensor is None:
+    raise RuntimeError(f"auto_brightness is on but the light sensor is missing: {light_sensor_error}")
 
 
 #############
@@ -225,6 +230,7 @@ def handle_power_button():
                 print("Temperature too high or unreadable, not turning on the lamp")
                 return
             print("Turning on")
+            update_power_limit(temperature) # apply the current limit before fading on, so a warm lamp never starts too bright
             set_output_brightness(user_brightness)
             last_temp_check = 0
             _power = True
@@ -247,8 +253,32 @@ def handle_decrease_button():
         set_output_brightness(user_brightness)
 
 
+def update_power_limit(temperature): # sets POWER_OUTPUT_LIMIT from the temperature. returns True if it changed
+    global POWER_OUTPUT_LIMIT
+    if not temperature_scaling:
+        return False
+
+    # if temperature is high but below MAX_TEMP, start down-scaling the power output
+    if temperature >= HIGH_TEMP:
+        new_limit = int(DEFAULT_POWER_OUTPUT * (MAX_TEMP - temperature) / (MAX_TEMP - HIGH_TEMP))
+        new_limit = max(0, min(new_limit, DEFAULT_POWER_OUTPUT))
+        if new_limit != POWER_OUTPUT_LIMIT:
+            print(f"Temperature {temperature: }C > HIGH_TEMP. Scaling power output limit to {new_limit}%")
+            POWER_OUTPUT_LIMIT = new_limit
+            return True
+
+    # if temperature is below HIGH_TEMP - 2c, restore the default power limit
+    elif temperature < (HIGH_TEMP - 2):
+        if POWER_OUTPUT_LIMIT != DEFAULT_POWER_OUTPUT:
+            print(f"Temperature {temperature: }C is below HIGH_TEMP({HIGH_TEMP}C). Restoring global power output limit to {DEFAULT_POWER_OUTPUT}%")
+            POWER_OUTPUT_LIMIT = DEFAULT_POWER_OUTPUT
+            return True
+
+    # between HIGH_TEMP - 2c and HIGH_TEMP the limit is left as it is
+    return False
+
 def check_temperature():
-    global _power, POWER_OUTPUT_LIMIT, last_temp_check, user_brightness
+    global _power, last_temp_check
     
     # Only check temperature every X seconds
     if time.monotonic() - last_temp_check < temperature_sample_rate:
@@ -266,22 +296,8 @@ def check_temperature():
             _power = False
         return
 
-    if temperature_scaling:
-        # if temperature is high but below MAX_TEMP, start down-scaling the power output
-        if temperature >= HIGH_TEMP:
-            new_limit = int(DEFAULT_POWER_OUTPUT * (MAX_TEMP - temperature) / (MAX_TEMP - HIGH_TEMP))
-            new_limit = max(0, min(new_limit, DEFAULT_POWER_OUTPUT))
-            if new_limit != POWER_OUTPUT_LIMIT:
-                print(f"Temperature {temperature: }C > HIGH_TEMP. Scaling power output limit to {new_limit}%")
-                POWER_OUTPUT_LIMIT = new_limit
-                set_output_brightness(user_brightness)
-        
-        # if temperature is below HIGH_TEMP - 2c, restore the default power limit
-        elif temperature < (HIGH_TEMP - 2):
-            if POWER_OUTPUT_LIMIT != DEFAULT_POWER_OUTPUT:
-                print(f"Temperature {temperature: }C is below HIGH_TEMP({HIGH_TEMP}C). Restoring global power output limit to {DEFAULT_POWER_OUTPUT}%")
-                POWER_OUTPUT_LIMIT = DEFAULT_POWER_OUTPUT
-                set_output_brightness(user_brightness)
+    if update_power_limit(temperature):
+        set_output_brightness(user_brightness)
 
 #############
 # MAIN LOOP #

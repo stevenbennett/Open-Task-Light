@@ -4,11 +4,14 @@ The CircuitPython hardware modules are replaced with small fakes and the real
 code.py is executed without its final run() call, so each test can drive the
 lamp's functions directly and inspect what was written to the DAC.
 
-Run from the repository root with:  python -m pytest "Open Task Light/QT Py Setup/tests"
+Run from the repository root with either:
+    python -m pytest "Open Task Light/QT Py Setup/tests"
+    python -m unittest discover -s "Open Task Light/QT Py Setup/tests"
 """
 import pathlib
 import sys
 import types
+import unittest
 
 CODE = pathlib.Path(__file__).resolve().parent.parent / 'QT Py' / 'code.py'
 
@@ -71,6 +74,8 @@ class VEML7700:
     ALS_100MS = 0x0
 
     def __init__(self, i2c):
+        if FAIL.get('veml_enable'):
+            raise RuntimeError('Unable to enable VEML7700 device')
         if FAIL.get('veml_init'):
             raise ValueError('No I2C device at address: 0x10')
         # A non-default starting value, so the test can see whether code.py sets it
@@ -88,6 +93,8 @@ class VEML7700:
 
 class TMP75:
     def __init__(self, i2c):
+        if FAIL.get('tmp_init'):
+            raise ValueError('No I2C device at address: 0x48')
         self.value = 25.0
         self.fail_reads = 0
 
@@ -103,7 +110,7 @@ def ns(**kw):
     return types.SimpleNamespace(**kw)
 
 
-def load(**fail):
+def load(auto_brightness=False, **fail):
     """Execute code.py against fake hardware and return its globals."""
     FAIL.clear()
     FAIL.update(fail)
@@ -125,6 +132,9 @@ def load(**fail):
         'microcontroller': ns(),
     }
     source = CODE.read_text()
+    if auto_brightness:
+        assert source.count('auto_brightness = False') == 1
+        source = source.replace('auto_brightness = False', 'auto_brightness = True')
     body, sep, _ = source.rpartition('\nrun()')
     assert sep, 'code.py no longer ends with run()'
     saved = {name: sys.modules.get(name) for name in fakes}
@@ -218,11 +228,38 @@ def test_lamp_refuses_to_turn_on_when_temperature_is_unreadable():
     assert g['_power'] is False
 
 
-def test_missing_light_sensor_does_not_stop_the_lamp_from_starting():
+def test_missing_light_sensor_is_allowed_without_auto_brightness():
     g = load(veml_init=True)
+    assert g['light_sensor'] is None
+    assert g['dac_out'].value == g['DAC_OFF_VALUE']
     turn_on(g)
-    g['_clock'].advance(10)
-    g['handle_auto_brightness']()
+    g['handle_auto_brightness']()  # harmless even if called
+
+
+def test_light_sensor_enable_failure_is_allowed_without_auto_brightness():
+    g = load(veml_enable=True)
+    assert g['light_sensor'] is None
+    turn_on(g)
+
+
+def test_missing_light_sensor_stops_startup_with_auto_brightness():
+    with unittest.TestCase().assertRaises(RuntimeError):
+        load(auto_brightness=True, veml_init=True)
+
+
+def test_light_sensor_enable_failure_stops_startup_with_auto_brightness():
+    with unittest.TestCase().assertRaises(RuntimeError):
+        load(auto_brightness=True, veml_enable=True)
+
+
+def test_auto_brightness_with_light_sensor_starts():
+    g = load(auto_brightness=True)
+    assert g['auto_brightness'] is True and g['light_sensor'] is not None
+
+
+def test_missing_temperature_sensor_stops_startup():
+    with unittest.TestCase().assertRaises(ValueError):
+        load(tmp_init=True)
 
 
 def test_light_sensor_read_error_is_skipped():
@@ -274,3 +311,75 @@ def test_auto_brightness_waits_between_adjustments():
 def test_light_sensor_integration_time_is_set_to_100ms():
     g = load()
     assert g['light_sensor'].light_integration_time == VEML7700.ALS_100MS
+
+
+def test_exact_max_temperature_prevents_turn_on():
+    g = load()
+    g['temp_sensor'].value = g['MAX_TEMP']
+    touch(g, 'power_button_raw')
+    assert not g['_power']
+    assert g['dac_out'].value == g['DAC_OFF_VALUE']
+
+
+def test_cutoff_still_works_with_scaling_disabled():
+    g = load()
+    turn_on(g)
+    g['temperature_scaling'] = False
+    g['temp_sensor'].value = g['MAX_TEMP']
+    g['_clock'].advance(10)
+    g['check_temperature']()
+    assert not g['_power']
+    assert g['dac_out'].value == g['DAC_OFF_VALUE']
+
+
+def test_temperature_read_recovers_after_failed_turn_on():
+    g = load()
+    g['temp_sensor'].fail_reads = g['TEMP_READ_ATTEMPTS']
+    touch(g, 'power_button_raw')
+    assert not g['_power']
+    turn_on(g)
+
+
+
+# --- bug 6: turn-on uses the power limit left over from before the lamp was off ---
+
+def test_warm_turn_on_never_exceeds_the_current_limit():
+    g = load()
+    g['user_brightness'] = g['Brightness'](100)
+    g['temp_sensor'].value = 54.0
+    n = len(g['dac_out'].writes)
+    turn_on(g)
+    assert g['POWER_OUTPUT_LIMIT'] == 33
+    limited = g['user_brightness'].as_driver_output()
+    # higher DAC values are dimmer: no write during turn-on may be brighter than the limited level
+    assert min(g['dac_out'].writes[n:]) == limited, 'lamp passed through a brighter level than its limit'
+
+
+def test_cool_turn_on_restores_full_power_immediately():
+    g = load()
+    g['user_brightness'] = g['Brightness'](100)
+    g['POWER_OUTPUT_LIMIT'] = 4  # left over from an earlier thermal shutdown
+    g['temp_sensor'].value = 40.0
+    turn_on(g)
+    assert g['POWER_OUTPUT_LIMIT'] == g['DEFAULT_POWER_OUTPUT']
+    assert g['dac_out'].value == 0
+
+
+def test_turn_on_in_hysteresis_band_keeps_the_existing_limit():
+    g = load()
+    g['POWER_OUTPUT_LIMIT'] = 16
+    g['temp_sensor'].value = g['HIGH_TEMP'] - 1
+    turn_on(g)
+    assert g['POWER_OUTPUT_LIMIT'] == 16
+
+
+def test_turn_on_with_scaling_disabled_ignores_the_limit_logic():
+    g = load()
+    g['temperature_scaling'] = False
+    g['temp_sensor'].value = 54.0
+    turn_on(g)
+    assert g['POWER_OUTPUT_LIMIT'] == g['DEFAULT_POWER_OUTPUT']
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(unittest.FunctionTestCase(fn) for name, fn in
+                              sorted(globals().items()) if name.startswith('test_'))

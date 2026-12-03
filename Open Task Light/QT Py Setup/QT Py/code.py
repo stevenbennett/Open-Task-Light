@@ -74,6 +74,7 @@ _power = False  # False means lamp is off by default (don't change this)
 # BRIGHTNESS MODE
 # "manual": brightness only changes with the buttons
 # "auto": brightness follows the ambient light sensor, one step at a time
+# "night_shift": checks the ambient light once at boot. if it's dark, every brightness level is scaled down by NIGHT_SHIFT_SCALE
 brightness_mode = "manual"
 temperature_scaling = True # Setting this false disables brightness scaling when temp sensor hits HIGH_TEMP. for safety the lamp will always turn off and stay off when it reaches MAX_TEMP
 temperature_sample_rate = 3 #time in seconds to poll temperature sensor, not much benefit to reducing this (outside of testing)
@@ -92,6 +93,10 @@ last_temp_check = 0
 LIGHT_SENSOR_MAX = 12000
 LIGHT_SENSOR_MIN = 1
 
+# NIGHT SHIFT CONFIG
+NIGHT_SHIFT_DARK_LUX = 50 # below this at boot counts as night. daytime in the office reads ~340lux. placeholder until measured at night
+NIGHT_SHIFT_SCALE = 0.5 # brightness multiplier at night. 0.5 = every level at half output. temperature scaling still applies on top
+
 # TEMPERATURE SENSOR CONFIG
 # these are conservative estimates based on PLA glass transition temperature of ~60c. can be bumped up a bit for PETG(75-80c) and bumped up quite a lot for polycarbonate 130c+ (check other component limits though...)
 # internal temps can reach 56c if DEFAULT_POWER_OUTPUT is 100. haven't test at 90 or below.
@@ -105,12 +110,23 @@ increase_button_raw.threshold = 20000
 decrease_button_raw.threshold = 20000
 
 # STARTUP CHECKS: stop with the LED off if the mode is unknown or needs a missing light sensor
-BRIGHTNESS_MODES = ("manual", "auto")
-LIGHT_SENSOR_MODES = ("auto",)
+BRIGHTNESS_MODES = ("manual", "auto", "night_shift")
+LIGHT_SENSOR_MODES = ("auto", "night_shift")
 if brightness_mode not in BRIGHTNESS_MODES:
     raise ValueError(f"brightness_mode must be one of {BRIGHTNESS_MODES}, not {brightness_mode!r}")
 if brightness_mode in LIGHT_SENSOR_MODES and light_sensor is None:
     raise RuntimeError(f"brightness_mode {brightness_mode!r} needs the light sensor, which is missing: {light_sensor_error}")
+
+# NIGHT SHIFT: check the ambient light once at boot. the LED is still off, so the sensor only sees the room
+night_shift_active = False
+if brightness_mode == "night_shift":
+    time.sleep(0.25) # let the light sensor finish its first 100ms reading
+    try:
+        boot_lux = light_sensor.lux
+        night_shift_active = boot_lux < NIGHT_SHIFT_DARK_LUX
+        print(f"Night shift: {boot_lux}lux at boot, using {'night' if night_shift_active else 'day'} brightness")
+    except OSError as e:
+        print(f"Night shift: light sensor read failed, using day brightness: {e}")
 
 
 #############
@@ -126,6 +142,9 @@ class Brightness:
             return DAC_OFF_VALUE
         # Scale the brightness by the power output limit
         effective_percentage = (self.flat_percentage * POWER_OUTPUT_LIMIT) / 100
+        # Scale it down further at night if night shift is active
+        if night_shift_active:
+            effective_percentage *= NIGHT_SHIFT_SCALE
         normalized_brightness = effective_percentage / 100
         scaled_brightness = 1 - (normalized_brightness ** 2)
         dac_value = int(scaled_brightness * DAC_BRIGHTNESS_FLOOR)

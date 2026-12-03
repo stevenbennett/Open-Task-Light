@@ -94,7 +94,7 @@ LIGHT_SENSOR_MAX = 12000
 LIGHT_SENSOR_MIN = 1
 
 # NIGHT SHIFT CONFIG
-NIGHT_SHIFT_DARK_LUX = 50 # below this at boot counts as night. daytime in the office reads ~340lux. placeholder until measured at night
+NIGHT_SHIFT_DARK_LUX = 30 # below this at boot counts as night. measured in the office: ~340lux daytime, ~7lux at twilight with a room light on, 0lux at night with a monitor on, ~2lux at night with the overhead light on
 NIGHT_SHIFT_SCALE = 0.5 # brightness multiplier at night. 0.5 = every level at half output. temperature scaling still applies on top
 
 # TEMPERATURE SENSOR CONFIG

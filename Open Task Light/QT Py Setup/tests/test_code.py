@@ -80,7 +80,7 @@ class VEML7700:
             raise ValueError('No I2C device at address: 0x10')
         # A non-default starting value, so the test can see whether code.py sets it
         self.light_integration_time = self.ALS_25MS
-        self.lux_value = 100.0
+        self.lux_value = FAIL.get('lux', 100.0)
         self.reads = 0
 
     @property
@@ -110,7 +110,7 @@ def ns(**kw):
     return types.SimpleNamespace(**kw)
 
 
-def load(auto_brightness=False, **fail):
+def load(mode="manual", **fail):
     """Execute code.py against fake hardware and return its globals."""
     FAIL.clear()
     FAIL.update(fail)
@@ -132,9 +132,9 @@ def load(auto_brightness=False, **fail):
         'microcontroller': ns(),
     }
     source = CODE.read_text()
-    if auto_brightness:
-        assert source.count('auto_brightness = False') == 1
-        source = source.replace('auto_brightness = False', 'auto_brightness = True')
+    if mode != "manual":
+        assert source.count('brightness_mode = "manual"') == 1
+        source = source.replace('brightness_mode = "manual"', f'brightness_mode = {mode!r}')
     body, sep, _ = source.rpartition('\nrun()')
     assert sep, 'code.py no longer ends with run()'
     saved = {name: sys.modules.get(name) for name in fakes}
@@ -244,17 +244,22 @@ def test_light_sensor_enable_failure_is_allowed_without_auto_brightness():
 
 def test_missing_light_sensor_stops_startup_with_auto_brightness():
     with unittest.TestCase().assertRaises(RuntimeError):
-        load(auto_brightness=True, veml_init=True)
+        load(mode="auto", veml_init=True)
 
 
 def test_light_sensor_enable_failure_stops_startup_with_auto_brightness():
     with unittest.TestCase().assertRaises(RuntimeError):
-        load(auto_brightness=True, veml_enable=True)
+        load(mode="auto", veml_enable=True)
 
 
 def test_auto_brightness_with_light_sensor_starts():
-    g = load(auto_brightness=True)
-    assert g['auto_brightness'] is True and g['light_sensor'] is not None
+    g = load(mode="auto")
+    assert g['brightness_mode'] == "auto" and g['light_sensor'] is not None
+
+
+def test_unknown_brightness_mode_stops_startup():
+    with unittest.TestCase().assertRaises(ValueError):
+        load(mode="sparkle")
 
 
 def test_missing_temperature_sensor_stops_startup():
@@ -379,6 +384,72 @@ def test_turn_on_with_scaling_disabled_ignores_the_limit_logic():
     g['temp_sensor'].value = 54.0
     turn_on(g)
     assert g['POWER_OUTPUT_LIMIT'] == g['DEFAULT_POWER_OUTPUT']
+
+
+# --- night shift ---
+
+def test_night_shift_at_night_halves_every_level():
+    g = load(mode="night_shift", lux=5.0)
+    assert g['night_shift_active'] is True
+    g['user_brightness'] = g['Brightness'](100)
+    turn_on(g)
+    g['night_shift_active'] = False
+    day_half = g['Brightness'](50).as_driver_output()
+    g['night_shift_active'] = True
+    assert g['dac_out'].value == day_half
+
+
+def test_night_shift_during_the_day_leaves_brightness_alone():
+    g = load(mode="night_shift", lux=340.0)
+    assert g['night_shift_active'] is False
+    g['user_brightness'] = g['Brightness'](100)
+    turn_on(g)
+    assert g['dac_out'].value == 0
+
+
+def test_night_shift_only_checks_at_boot():
+    g = load(mode="night_shift", lux=5.0)
+    g['light_sensor'].lux_value = 5000.0
+    turn_on(g)
+    for _ in range(10):
+        g['_clock'].advance(3)
+        g['check_temperature']()
+    assert g['night_shift_active'] is True
+
+
+def test_temperature_scaling_still_applies_with_night_shift():
+    g = load(mode="night_shift", lux=5.0)
+    g['user_brightness'] = g['Brightness'](100)
+    turn_on(g)
+    g['temp_sensor'].value = 53.0  # 50% thermal limit
+    g['_clock'].advance(10)
+    g['check_temperature']()
+    assert g['POWER_OUTPUT_LIMIT'] == 50
+    g['night_shift_active'] = False
+    g['POWER_OUTPUT_LIMIT'] = 100
+    day_quarter = g['Brightness'](25).as_driver_output()
+    assert g['dac_out'].value == day_quarter  # 100% x 0.5 thermal x 0.5 night
+
+
+def test_night_shift_cutoff_still_turns_lamp_off():
+    g = load(mode="night_shift", lux=5.0)
+    turn_on(g)
+    g['temp_sensor'].value = g['MAX_TEMP']
+    g['_clock'].advance(10)
+    g['check_temperature']()
+    assert g['_power'] is False
+    assert g['dac_out'].value == g['DAC_OFF_VALUE']
+
+
+def test_night_shift_needs_the_light_sensor():
+    with unittest.TestCase().assertRaises(RuntimeError):
+        load(mode="night_shift", veml_init=True)
+
+
+def test_night_shift_read_error_at_boot_uses_day_brightness():
+    g = load(mode="night_shift", veml_read=True, lux=5.0)
+    assert g['night_shift_active'] is False
+    turn_on(g)
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(unittest.FunctionTestCase(fn) for name, fn in

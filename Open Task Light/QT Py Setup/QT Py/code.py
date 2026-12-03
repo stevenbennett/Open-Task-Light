@@ -44,7 +44,7 @@ switch_control.value = True
 i2c = busio.I2C(board.SCL, board.SDA)
 
 # INITIALIZE SENSORS
-# LIGHT SENSOR (VEML7700). Only required when auto_brightness is on (checked after SETTINGS)
+# LIGHT SENSOR (VEML7700). Only required when brightness_mode uses it (checked after SETTINGS)
 try:
     light_sensor = adafruit_veml7700.VEML7700(i2c)
     light_sensor.light_integration_time = adafruit_veml7700.VEML7700.ALS_100MS
@@ -71,7 +71,11 @@ decrease_button = Debouncer(lambda: decrease_button_raw.value)
 ############
 # LAMP SETUP
 _power = False  # False means lamp is off by default (don't change this)
-auto_brightness = False
+# BRIGHTNESS MODE
+# "manual": brightness only changes with the buttons
+# "auto": brightness follows the ambient light sensor, one step at a time
+# "night_shift": checks the ambient light once at boot. if it's dark, every brightness level is scaled down by NIGHT_SHIFT_SCALE
+brightness_mode = "manual"
 temperature_scaling = True # Setting this false disables brightness scaling when temp sensor hits HIGH_TEMP. for safety the lamp will always turn off and stay off when it reaches MAX_TEMP
 temperature_sample_rate = 3 #time in seconds to poll temperature sensor, not much benefit to reducing this (outside of testing)
 
@@ -89,6 +93,10 @@ last_temp_check = 0
 LIGHT_SENSOR_MAX = 12000
 LIGHT_SENSOR_MIN = 1
 
+# NIGHT SHIFT CONFIG
+NIGHT_SHIFT_DARK_LUX = 30 # below this at boot counts as night. measured in the office: ~340lux daytime, ~7lux at twilight with a room light on, 0lux at night with a monitor on, ~2lux at night with the overhead light on
+NIGHT_SHIFT_SCALE = 0.5 # brightness multiplier at night. 0.5 = every level at half output. temperature scaling still applies on top
+
 # TEMPERATURE SENSOR CONFIG
 # these are conservative estimates based on PLA glass transition temperature of ~60c. can be bumped up a bit for PETG(75-80c) and bumped up quite a lot for polycarbonate 130c+ (check other component limits though...)
 # internal temps can reach 56c if DEFAULT_POWER_OUTPUT is 100. haven't test at 90 or below.
@@ -101,9 +109,24 @@ power_button_raw.threshold = 20000
 increase_button_raw.threshold = 20000
 decrease_button_raw.threshold = 20000
 
-# STARTUP CHECK: auto brightness can't work without the light sensor, so stop with the LED off
-if auto_brightness and light_sensor is None:
-    raise RuntimeError(f"auto_brightness is on but the light sensor is missing: {light_sensor_error}")
+# STARTUP CHECKS: stop with the LED off if the mode is unknown or needs a missing light sensor
+BRIGHTNESS_MODES = ("manual", "auto", "night_shift")
+LIGHT_SENSOR_MODES = ("auto", "night_shift")
+if brightness_mode not in BRIGHTNESS_MODES:
+    raise ValueError(f"brightness_mode must be one of {BRIGHTNESS_MODES}, not {brightness_mode!r}")
+if brightness_mode in LIGHT_SENSOR_MODES and light_sensor is None:
+    raise RuntimeError(f"brightness_mode {brightness_mode!r} needs the light sensor, which is missing: {light_sensor_error}")
+
+# NIGHT SHIFT: check the ambient light once at boot. the LED is still off, so the sensor only sees the room
+night_shift_active = False
+if brightness_mode == "night_shift":
+    time.sleep(0.25) # let the light sensor finish its first 100ms reading
+    try:
+        boot_lux = light_sensor.lux
+        night_shift_active = boot_lux < NIGHT_SHIFT_DARK_LUX
+        print(f"Night shift: {boot_lux}lux at boot, using {'night' if night_shift_active else 'day'} brightness")
+    except OSError as e:
+        print(f"Night shift: light sensor read failed, using day brightness: {e}")
 
 
 #############
@@ -119,6 +142,9 @@ class Brightness:
             return DAC_OFF_VALUE
         # Scale the brightness by the power output limit
         effective_percentage = (self.flat_percentage * POWER_OUTPUT_LIMIT) / 100
+        # Scale it down further at night if night shift is active
+        if night_shift_active:
+            effective_percentage *= NIGHT_SHIFT_SCALE
         normalized_brightness = effective_percentage / 100
         scaled_brightness = 1 - (normalized_brightness ** 2)
         dac_value = int(scaled_brightness * DAC_BRIGHTNESS_FLOOR)
@@ -309,7 +335,7 @@ def run():
         if _power:
             handle_increase_button()
             handle_decrease_button()
-            if auto_brightness:
+            if brightness_mode == "auto":
                 handle_auto_brightness()
             check_temperature()
         time.sleep(0.01) #this is a good frequency for button presses, but really fast for sensor updates. add a higher limit when polling sensors (though i2c seems to ok polling really fast)

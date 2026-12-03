@@ -44,7 +44,7 @@ switch_control.value = True
 i2c = busio.I2C(board.SCL, board.SDA)
 
 # INITIALIZE SENSORS
-# LIGHT SENSOR (VEML7700). Only required when auto_brightness is on (checked after SETTINGS)
+# LIGHT SENSOR (VEML7700). Only required when brightness_mode uses it (checked after SETTINGS)
 try:
     light_sensor = adafruit_veml7700.VEML7700(i2c)
     light_sensor.light_integration_time = adafruit_veml7700.VEML7700.ALS_100MS
@@ -71,7 +71,10 @@ decrease_button = Debouncer(lambda: decrease_button_raw.value)
 ############
 # LAMP SETUP
 _power = False  # False means lamp is off by default (don't change this)
-auto_brightness = False
+# BRIGHTNESS MODE
+# "manual": brightness only changes with the buttons
+# "auto": brightness follows the ambient light sensor, one step at a time
+brightness_mode = "manual"
 temperature_scaling = True # Setting this false disables brightness scaling when temp sensor hits HIGH_TEMP. for safety the lamp will always turn off and stay off when it reaches MAX_TEMP
 temperature_sample_rate = 3 #time in seconds to poll temperature sensor, not much benefit to reducing this (outside of testing)
 
@@ -101,9 +104,13 @@ power_button_raw.threshold = 20000
 increase_button_raw.threshold = 20000
 decrease_button_raw.threshold = 20000
 
-# STARTUP CHECK: auto brightness can't work without the light sensor, so stop with the LED off
-if auto_brightness and light_sensor is None:
-    raise RuntimeError(f"auto_brightness is on but the light sensor is missing: {light_sensor_error}")
+# STARTUP CHECKS: stop with the LED off if the mode is unknown or needs a missing light sensor
+BRIGHTNESS_MODES = ("manual", "auto")
+LIGHT_SENSOR_MODES = ("auto",)
+if brightness_mode not in BRIGHTNESS_MODES:
+    raise ValueError(f"brightness_mode must be one of {BRIGHTNESS_MODES}, not {brightness_mode!r}")
+if brightness_mode in LIGHT_SENSOR_MODES and light_sensor is None:
+    raise RuntimeError(f"brightness_mode {brightness_mode!r} needs the light sensor, which is missing: {light_sensor_error}")
 
 
 #############
@@ -309,7 +316,7 @@ def run():
         if _power:
             handle_increase_button()
             handle_decrease_button()
-            if auto_brightness:
+            if brightness_mode == "auto":
                 handle_auto_brightness()
             check_temperature()
         time.sleep(0.01) #this is a good frequency for button presses, but really fast for sensor updates. add a higher limit when polling sensors (though i2c seems to ok polling really fast)

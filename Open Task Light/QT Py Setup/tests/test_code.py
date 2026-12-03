@@ -110,7 +110,7 @@ def ns(**kw):
     return types.SimpleNamespace(**kw)
 
 
-def load(auto_brightness=False, **fail):
+def load(mode="manual", **fail):
     """Execute code.py against fake hardware and return its globals."""
     FAIL.clear()
     FAIL.update(fail)
@@ -132,9 +132,9 @@ def load(auto_brightness=False, **fail):
         'microcontroller': ns(),
     }
     source = CODE.read_text()
-    if auto_brightness:
-        assert source.count('auto_brightness = False') == 1
-        source = source.replace('auto_brightness = False', 'auto_brightness = True')
+    if mode != "manual":
+        assert source.count('brightness_mode = "manual"') == 1
+        source = source.replace('brightness_mode = "manual"', f'brightness_mode = {mode!r}')
     body, sep, _ = source.rpartition('\nrun()')
     assert sep, 'code.py no longer ends with run()'
     saved = {name: sys.modules.get(name) for name in fakes}
@@ -244,17 +244,22 @@ def test_light_sensor_enable_failure_is_allowed_without_auto_brightness():
 
 def test_missing_light_sensor_stops_startup_with_auto_brightness():
     with unittest.TestCase().assertRaises(RuntimeError):
-        load(auto_brightness=True, veml_init=True)
+        load(mode="auto", veml_init=True)
 
 
 def test_light_sensor_enable_failure_stops_startup_with_auto_brightness():
     with unittest.TestCase().assertRaises(RuntimeError):
-        load(auto_brightness=True, veml_enable=True)
+        load(mode="auto", veml_enable=True)
 
 
 def test_auto_brightness_with_light_sensor_starts():
-    g = load(auto_brightness=True)
-    assert g['auto_brightness'] is True and g['light_sensor'] is not None
+    g = load(mode="auto")
+    assert g['brightness_mode'] == "auto" and g['light_sensor'] is not None
+
+
+def test_unknown_brightness_mode_stops_startup():
+    with unittest.TestCase().assertRaises(ValueError):
+        load(mode="sparkle")
 
 
 def test_missing_temperature_sensor_stops_startup():

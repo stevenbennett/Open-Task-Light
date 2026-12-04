@@ -1,4 +1,5 @@
 import microcontroller
+import os
 import time, board, busio, math
 import digitalio
 import adafruit_veml7700
@@ -78,6 +79,7 @@ _power = False  # False means lamp is off by default (don't change this)
 brightness_mode = "manual"
 temperature_scaling = True # Setting this false disables brightness scaling when temp sensor hits HIGH_TEMP. for safety the lamp will always turn off and stay off when it reaches MAX_TEMP
 temperature_sample_rate = 3 #time in seconds to poll temperature sensor, not much benefit to reducing this (outside of testing)
+print_temperature = False # True prints every temperature reading over USB serial
 
 # LED BRIGHTNESS CONFIG
 # should probably update this so you can just declare one variable like `brightnesslevels = 4` and STEP, MIN_BRIGHTNESS, and MAX_BRIGHTNESS are calculated from that. This would allow you to easily go from 3 to 4 to 5 or even like 10 brightness levels without having to change a bunch of other variables. It might also break something even if you did all of that.
@@ -104,6 +106,48 @@ NIGHT_SHIFT_SETTLE = 0.25 # seconds the LED must be off before reading, so the s
 HIGH_TEMP = 50
 MAX_TEMP = 56
 TEMP_READ_ATTEMPTS = 3 # a reading that still fails after this many tries is treated as too hot
+
+# SETTINGS.TOML OVERRIDES (optional)
+# a setting in the lamp's settings.toml (on the CIRCUITPY drive) replaces the value above, so your lamp can differ
+# from these defaults and keep its settings when code.py is updated. leave a setting out, or have no settings.toml,
+# to use the value above. settings.toml only holds whole numbers and quoted text, for example:
+#   OTL_BRIGHTNESS_MODE = "night_shift"  # "manual", "auto" or "night_shift"
+#   OTL_NIGHT_SHIFT_DARK_LUX = 15        # whole lux
+#   OTL_NIGHT_SHIFT_PERCENT = 50         # night brightness as a percent of normal, 1-100
+#   OTL_PRINT_TEMPERATURE = 1            # 1 prints temperature readings, 0 doesn't
+#   OTL_HIGH_TEMP = 48                   # lowers HIGH_TEMP. can't raise it above the value in this file
+#   OTL_MAX_TEMP = 54                    # lowers MAX_TEMP. can't raise it above the value in this file
+# a setting with the wrong type or range stops startup with the LED off, like any other configuration error
+def setting(name, default, kind):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    if type(value) is not kind:
+        raise ValueError(f"{name} in settings.toml must be a {'whole number' if kind is int else 'quoted text'}, not {value!r}")
+    print(f"settings.toml: {name} = {value!r}")
+    return value
+
+def lower_only_setting(name, default): # thermal limits can only get more conservative from settings.toml
+    value = setting(name, default, int)
+    if value > default:
+        print(f"settings.toml: ignoring {name} = {value}, it can't be higher than {default} in code.py")
+        return default
+    return value
+
+brightness_mode = setting("OTL_BRIGHTNESS_MODE", brightness_mode, str)
+NIGHT_SHIFT_DARK_LUX = setting("OTL_NIGHT_SHIFT_DARK_LUX", NIGHT_SHIFT_DARK_LUX, int)
+if NIGHT_SHIFT_DARK_LUX < 0:
+    raise ValueError(f"OTL_NIGHT_SHIFT_DARK_LUX can't be negative, not {NIGHT_SHIFT_DARK_LUX}")
+night_shift_percent = setting("OTL_NIGHT_SHIFT_PERCENT", None, int)
+if night_shift_percent is not None:
+    if not 1 <= night_shift_percent <= 100:
+        raise ValueError(f"OTL_NIGHT_SHIFT_PERCENT must be from 1 to 100, not {night_shift_percent}")
+    NIGHT_SHIFT_SCALE = night_shift_percent / 100
+print_temperature = setting("OTL_PRINT_TEMPERATURE", int(print_temperature), int) != 0
+HIGH_TEMP = lower_only_setting("OTL_HIGH_TEMP", HIGH_TEMP)
+MAX_TEMP = lower_only_setting("OTL_MAX_TEMP", MAX_TEMP)
+if HIGH_TEMP >= MAX_TEMP:
+    raise ValueError(f"HIGH_TEMP ({HIGH_TEMP}) must be below MAX_TEMP ({MAX_TEMP})")
 
 # CAPACITIVE TOUCH THRESHOLD, INCREASE IF TOO SENSITIVE
 power_button_raw.threshold = 20000
@@ -184,8 +228,8 @@ def get_temperature(): # returns None if the sensor can't be read
         except OSError as e:
             print(f"Temperature read failed: {e}")
             continue
-        # debugging
-        print(f"Temperature: {temperature}°C")
+        if print_temperature:
+            print(f"Temperature: {temperature}°C")
         return temperature
     return None
 

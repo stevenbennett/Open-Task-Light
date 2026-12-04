@@ -110,8 +110,12 @@ def ns(**kw):
     return types.SimpleNamespace(**kw)
 
 
-def load(mode="manual", **fail):
-    """Execute code.py against fake hardware and return its globals."""
+def load(mode="manual", settings=None, **fail):
+    """Execute code.py against fake hardware and return its globals.
+
+    settings stands in for the lamp's settings.toml; None means there is no file.
+    """
+    settings = settings or {}
     FAIL.clear()
     FAIL.update(fail)
     clock = Clock()
@@ -130,6 +134,7 @@ def load(mode="manual", **fail):
         'barbudor_tmp75': ns(TMP75=TMP75),
         'neopixel': ns(NeoPixel=lambda pin, n, brightness: [None] * n),
         'microcontroller': ns(),
+        'os': ns(getenv=lambda name, default=None: settings.get(name, default)),
     }
     source = CODE.read_text()
     if mode != "manual":
@@ -150,6 +155,14 @@ def load(mode="manual", **fail):
                 sys.modules[name] = module
     g['_clock'] = clock
     return g
+
+
+def raises(exception, **load_args):
+    try:
+        load(**load_args)
+    except exception as e:
+        return str(e)
+    raise AssertionError(f'{exception.__name__} not raised')
 
 
 def touch(g, button):
@@ -517,6 +530,64 @@ def test_night_shift_read_error_at_power_on_uses_day_brightness():
     g = load(mode="night_shift", veml_read=True, lux=5.0)
     turn_on(g)
     assert g['night_shift_active'] is False
+
+# --- optional settings.toml overrides ---
+
+def test_without_settings_toml_the_code_py_values_are_used():
+    g = load()
+    assert g['brightness_mode'] == "manual"
+    assert g['NIGHT_SHIFT_DARK_LUX'] == 15
+    assert g['NIGHT_SHIFT_SCALE'] == 0.5
+    assert g['print_temperature'] is False
+    assert (g['HIGH_TEMP'], g['MAX_TEMP']) == (50, 56)
+
+
+def test_settings_toml_overrides_brightness_mode_and_night_shift():
+    g = load(settings={'OTL_BRIGHTNESS_MODE': 'night_shift', 'OTL_NIGHT_SHIFT_DARK_LUX': 40,
+                       'OTL_NIGHT_SHIFT_PERCENT': 30}, lux=35.0)
+    assert g['brightness_mode'] == "night_shift"
+    g['user_brightness'] = g['Brightness'](100)
+    turn_on(g)
+    assert g['night_shift_active'] is True  # 35 lux is dark with a 40 lux threshold
+    g['night_shift_active'] = False
+    assert g['dac_out'].value == g['Brightness'](30).as_driver_output()
+
+
+def test_settings_toml_can_turn_temperature_printing_on():
+    assert load(settings={'OTL_PRINT_TEMPERATURE': 1})['print_temperature'] is True
+    assert load(settings={'OTL_PRINT_TEMPERATURE': 0})['print_temperature'] is False
+
+
+def test_settings_toml_can_lower_thermal_limits():
+    g = load(settings={'OTL_HIGH_TEMP': 45, 'OTL_MAX_TEMP': 52})
+    assert (g['HIGH_TEMP'], g['MAX_TEMP']) == (45, 52)
+    g['temp_sensor'].value = 52.0
+    touch(g, 'power_button_raw')
+    assert g['_power'] is False
+
+
+def test_settings_toml_cannot_raise_thermal_limits():
+    g = load(settings={'OTL_HIGH_TEMP': 70, 'OTL_MAX_TEMP': 90})
+    assert (g['HIGH_TEMP'], g['MAX_TEMP']) == (50, 56)
+
+
+def test_settings_toml_mistakes_stop_startup():
+    assert 'OTL_BRIGHTNESS_MODE' in raises(ValueError, settings={'OTL_BRIGHTNESS_MODE': 3})
+    assert 'brightness_mode' in raises(ValueError, settings={'OTL_BRIGHTNESS_MODE': 'nightshift'})
+    assert 'OTL_NIGHT_SHIFT_PERCENT' in raises(ValueError, settings={'OTL_NIGHT_SHIFT_PERCENT': 0})
+    assert 'OTL_NIGHT_SHIFT_DARK_LUX' in raises(ValueError, settings={'OTL_NIGHT_SHIFT_DARK_LUX': '15'})
+    assert 'HIGH_TEMP' in raises(ValueError, settings={'OTL_MAX_TEMP': 50})
+
+
+def test_temperature_is_printed_only_when_turned_on():
+    import contextlib, io
+    for value, expected in ((None, False), (1, True)):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            g = load(settings={} if value is None else {'OTL_PRINT_TEMPERATURE': value})
+            g['get_temperature']()
+        assert ('Temperature: 25.0' in out.getvalue()) is expected
+
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(unittest.FunctionTestCase(fn) for name, fn in

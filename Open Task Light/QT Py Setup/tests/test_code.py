@@ -567,8 +567,14 @@ def test_settings_toml_can_lower_thermal_limits():
 
 
 def test_settings_toml_cannot_raise_thermal_limits():
-    g = load(settings={'OTL_HIGH_TEMP': 70, 'OTL_MAX_TEMP': 90})
+    import contextlib, io
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        g = load(settings={'OTL_HIGH_TEMP': 70, 'OTL_MAX_TEMP': 90})
     assert (g['HIGH_TEMP'], g['MAX_TEMP']) == (50, 56)
+    # only the "ignoring" line, so the value never reads as accepted
+    lines = [line for line in out.getvalue().splitlines() if 'OTL_MAX_TEMP' in line]
+    assert lines == ["settings.toml: ignoring OTL_MAX_TEMP = 90, it can't be higher than 56 in code.py"]
 
 
 def test_settings_toml_mistakes_stop_startup():

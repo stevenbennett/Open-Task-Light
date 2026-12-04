@@ -118,20 +118,27 @@ TEMP_READ_ATTEMPTS = 3 # a reading that still fails after this many tries is tre
 #   OTL_HIGH_TEMP = 48                   # lowers HIGH_TEMP. can't raise it above the value in this file
 #   OTL_MAX_TEMP = 54                    # lowers MAX_TEMP. can't raise it above the value in this file
 # a setting with the wrong type or range stops startup with the LED off, like any other configuration error
-def setting(name, default, kind):
+def read_setting(name, kind): # None if settings.toml doesn't set it
     value = os.getenv(name)
+    if value is not None and type(value) is not kind:
+        raise ValueError(f"{name} in settings.toml must be a {'whole number' if kind is int else 'quoted text'}, not {value!r}")
+    return value
+
+def setting(name, default, kind):
+    value = read_setting(name, kind)
     if value is None:
         return default
-    if type(value) is not kind:
-        raise ValueError(f"{name} in settings.toml must be a {'whole number' if kind is int else 'quoted text'}, not {value!r}")
     print(f"settings.toml: {name} = {value!r}")
     return value
 
 def lower_only_setting(name, default): # thermal limits can only get more conservative from settings.toml
-    value = setting(name, default, int)
+    value = read_setting(name, int)
+    if value is None:
+        return default
     if value > default:
         print(f"settings.toml: ignoring {name} = {value}, it can't be higher than {default} in code.py")
         return default
+    print(f"settings.toml: {name} = {value!r}")
     return value
 
 brightness_mode = setting("OTL_BRIGHTNESS_MODE", brightness_mode, str)

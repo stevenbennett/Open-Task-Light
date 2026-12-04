@@ -390,9 +390,9 @@ def test_turn_on_with_scaling_disabled_ignores_the_limit_logic():
 
 def test_night_shift_at_night_halves_every_level():
     g = load(mode="night_shift", lux=5.0)
-    assert g['night_shift_active'] is True
     g['user_brightness'] = g['Brightness'](100)
     turn_on(g)
+    assert g['night_shift_active'] is True
     g['night_shift_active'] = False
     day_half = g['Brightness'](50).as_driver_output()
     g['night_shift_active'] = True
@@ -401,20 +401,87 @@ def test_night_shift_at_night_halves_every_level():
 
 def test_night_shift_during_the_day_leaves_brightness_alone():
     g = load(mode="night_shift", lux=340.0)
-    assert g['night_shift_active'] is False
     g['user_brightness'] = g['Brightness'](100)
     turn_on(g)
+    assert g['night_shift_active'] is False
     assert g['dac_out'].value == 0
 
 
-def test_night_shift_only_checks_at_boot():
+def test_night_shift_does_not_read_the_light_sensor_at_boot():
     g = load(mode="night_shift", lux=5.0)
-    g['light_sensor'].lux_value = 5000.0
+    assert g['light_sensor'].reads == 0
+    assert g['night_shift_active'] is False
+
+
+def test_night_shift_checks_at_each_power_on_but_not_while_on():
+    g = load(mode="night_shift", lux=5.0)
+    g['user_brightness'] = g['Brightness'](100)
     turn_on(g)
+    assert g['night_shift_active'] is True
+    g['light_sensor'].lux_value = 5000.0
     for _ in range(10):
         g['_clock'].advance(3)
         g['check_temperature']()
+    assert g['night_shift_active'] is True  # the LED's own light never counts
+    touch(g, 'power_button_raw')  # off
+    g['_clock'].advance(60)
+    turn_on(g)
+    assert g['night_shift_active'] is False
+    assert g['dac_out'].value == 0  # day brightness, full output
+
+
+class TimedLightSensor:
+    """Records the clock time of every light reading."""
+    def __init__(self, clock, lux):
+        self.clock = clock
+        self.lux_value = lux
+        self.read_times = []
+
+    @property
+    def lux(self):
+        self.read_times.append(self.clock.t)
+        return self.lux_value
+
+
+def test_night_shift_waits_for_the_led_to_clear_before_reading():
+    g = load(mode="night_shift", lux=5.0)
+    turn_on(g)
+    touch(g, 'power_button_raw')  # off, then straight back on
+    sensor = TimedLightSensor(g['_clock'], 5.0)
+    g['light_sensor'] = sensor
+    turn_on(g)
+    assert len(sensor.read_times) == 1
+    assert sensor.read_times[0] - g['led_off_since'] >= g['NIGHT_SHIFT_SETTLE']
     assert g['night_shift_active'] is True
+
+
+def test_night_shift_waits_after_a_thermal_cutoff_too():
+    g = load(mode="night_shift", lux=5.0)
+    turn_on(g)
+    g['temp_sensor'].value = g['MAX_TEMP']
+    g['_clock'].advance(10)
+    g['check_temperature']()
+    assert g['_power'] is False
+    g['temp_sensor'].value = 30.0
+    sensor = TimedLightSensor(g['_clock'], 5.0)
+    g['light_sensor'] = sensor
+    turn_on(g)
+    assert sensor.read_times[0] - g['led_off_since'] >= g['NIGHT_SHIFT_SETTLE']
+
+
+def test_manual_mode_never_reads_the_light_sensor_at_power_on():
+    g = load(lux=5.0)
+    turn_on(g)
+    assert g['light_sensor'].reads == 0
+    assert g['night_shift_active'] is False
+
+
+def test_night_shift_is_not_checked_when_too_hot_to_turn_on():
+    g = load(mode="night_shift", lux=5.0)
+    g['temp_sensor'].value = g['MAX_TEMP']
+    touch(g, 'power_button_raw')
+    assert g['_power'] is False
+    assert g['light_sensor'].reads == 0
 
 
 def test_temperature_scaling_still_applies_with_night_shift():
@@ -446,10 +513,10 @@ def test_night_shift_needs_the_light_sensor():
         load(mode="night_shift", veml_init=True)
 
 
-def test_night_shift_read_error_at_boot_uses_day_brightness():
+def test_night_shift_read_error_at_power_on_uses_day_brightness():
     g = load(mode="night_shift", veml_read=True, lux=5.0)
-    assert g['night_shift_active'] is False
     turn_on(g)
+    assert g['night_shift_active'] is False
 
 def load_tests(loader, tests, pattern):
     return unittest.TestSuite(unittest.FunctionTestCase(fn) for name, fn in

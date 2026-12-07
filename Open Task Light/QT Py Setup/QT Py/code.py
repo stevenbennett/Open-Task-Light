@@ -1,4 +1,5 @@
 import microcontroller
+import os
 import time, board, busio, math
 import digitalio
 import adafruit_veml7700
@@ -74,10 +75,11 @@ _power = False  # False means lamp is off by default (don't change this)
 # BRIGHTNESS MODE
 # "manual": brightness only changes with the buttons
 # "auto": brightness follows the ambient light sensor, one step at a time
-# "night_shift": checks the ambient light once at boot. if it's dark, every brightness level is scaled down by NIGHT_SHIFT_SCALE
+# "night_shift": checks the ambient light each time the power button turns the lamp on. if it's dark, every brightness level is scaled down by NIGHT_SHIFT_SCALE
 brightness_mode = "manual"
 temperature_scaling = True # Setting this false disables brightness scaling when temp sensor hits HIGH_TEMP. for safety the lamp will always turn off and stay off when it reaches MAX_TEMP
 temperature_sample_rate = 3 #time in seconds to poll temperature sensor, not much benefit to reducing this (outside of testing)
+print_temperature = False # True prints every temperature reading over USB serial
 
 # LED BRIGHTNESS CONFIG
 # should probably update this so you can just declare one variable like `brightnesslevels = 4` and STEP, MIN_BRIGHTNESS, and MAX_BRIGHTNESS are calculated from that. This would allow you to easily go from 3 to 4 to 5 or even like 10 brightness levels without having to change a bunch of other variables. It might also break something even if you did all of that.
@@ -94,8 +96,9 @@ LIGHT_SENSOR_MAX = 12000
 LIGHT_SENSOR_MIN = 1
 
 # NIGHT SHIFT CONFIG
-NIGHT_SHIFT_DARK_LUX = 30 # below this at boot counts as night. measured in the office: ~340lux daytime, ~7lux at twilight with a room light on, 0lux at night with a monitor on, ~2lux at night with the overhead light on
+NIGHT_SHIFT_DARK_LUX = 15 # below this at power on counts as night. measured in the office: ~340lux daytime, ~34lux on a very cloudy morning near a window, ~7lux at twilight with a room light on, ~2lux at night with the overhead light on, 0lux at night with a monitor on
 NIGHT_SHIFT_SCALE = 0.5 # brightness multiplier at night. 0.5 = every level at half output. temperature scaling still applies on top
+NIGHT_SHIFT_SETTLE = 0.25 # seconds the LED must be off before reading, so the sensor's 100ms reading only sees the room
 
 # TEMPERATURE SENSOR CONFIG
 # these are conservative estimates based on PLA glass transition temperature of ~60c. can be bumped up a bit for PETG(75-80c) and bumped up quite a lot for polycarbonate 130c+ (check other component limits though...)
@@ -103,6 +106,55 @@ NIGHT_SHIFT_SCALE = 0.5 # brightness multiplier at night. 0.5 = every level at h
 HIGH_TEMP = 50
 MAX_TEMP = 56
 TEMP_READ_ATTEMPTS = 3 # a reading that still fails after this many tries is treated as too hot
+
+# SETTINGS.TOML OVERRIDES (optional)
+# a setting in the lamp's settings.toml (on the CIRCUITPY drive) replaces the value above, so your lamp can differ
+# from these defaults and keep its settings when code.py is updated. leave a setting out, or have no settings.toml,
+# to use the value above. settings.toml only holds whole numbers and quoted text, for example:
+#   OTL_BRIGHTNESS_MODE = "night_shift"  # "manual", "auto" or "night_shift"
+#   OTL_NIGHT_SHIFT_DARK_LUX = 15        # whole lux
+#   OTL_NIGHT_SHIFT_PERCENT = 50         # night brightness as a percent of normal, 1-100
+#   OTL_PRINT_TEMPERATURE = 1            # 1 prints temperature readings, 0 doesn't
+#   OTL_HIGH_TEMP = 48                   # lowers HIGH_TEMP. can't raise it above the value in this file
+#   OTL_MAX_TEMP = 54                    # lowers MAX_TEMP. can't raise it above the value in this file
+# a setting with the wrong type or range stops startup with the LED off, like any other configuration error
+def read_setting(name, kind): # None if settings.toml doesn't set it
+    value = os.getenv(name)
+    if value is not None and type(value) is not kind:
+        raise ValueError(f"{name} in settings.toml must be a {'whole number' if kind is int else 'quoted text'}, not {value!r}")
+    return value
+
+def setting(name, default, kind):
+    value = read_setting(name, kind)
+    if value is None:
+        return default
+    print(f"settings.toml: {name} = {value!r}")
+    return value
+
+def lower_only_setting(name, default): # thermal limits can only get more conservative from settings.toml
+    value = read_setting(name, int)
+    if value is None:
+        return default
+    if value > default:
+        print(f"settings.toml: ignoring {name} = {value}, using {default}. Thermal limits can only be lowered, not raised above code.py")
+        return default
+    print(f"settings.toml: {name} = {value!r}")
+    return value
+
+brightness_mode = setting("OTL_BRIGHTNESS_MODE", brightness_mode, str)
+NIGHT_SHIFT_DARK_LUX = setting("OTL_NIGHT_SHIFT_DARK_LUX", NIGHT_SHIFT_DARK_LUX, int)
+if NIGHT_SHIFT_DARK_LUX < 0:
+    raise ValueError(f"OTL_NIGHT_SHIFT_DARK_LUX can't be negative, not {NIGHT_SHIFT_DARK_LUX}")
+night_shift_percent = setting("OTL_NIGHT_SHIFT_PERCENT", None, int)
+if night_shift_percent is not None:
+    if not 1 <= night_shift_percent <= 100:
+        raise ValueError(f"OTL_NIGHT_SHIFT_PERCENT must be from 1 to 100, not {night_shift_percent}")
+    NIGHT_SHIFT_SCALE = night_shift_percent / 100
+print_temperature = setting("OTL_PRINT_TEMPERATURE", int(print_temperature), int) != 0
+HIGH_TEMP = lower_only_setting("OTL_HIGH_TEMP", HIGH_TEMP)
+MAX_TEMP = lower_only_setting("OTL_MAX_TEMP", MAX_TEMP)
+if HIGH_TEMP >= MAX_TEMP:
+    raise ValueError(f"HIGH_TEMP ({HIGH_TEMP}) must be below MAX_TEMP ({MAX_TEMP})")
 
 # CAPACITIVE TOUCH THRESHOLD, INCREASE IF TOO SENSITIVE
 power_button_raw.threshold = 20000
@@ -117,16 +169,9 @@ if brightness_mode not in BRIGHTNESS_MODES:
 if brightness_mode in LIGHT_SENSOR_MODES and light_sensor is None:
     raise RuntimeError(f"brightness_mode {brightness_mode!r} needs the light sensor, which is missing: {light_sensor_error}")
 
-# NIGHT SHIFT: check the ambient light once at boot. the LED is still off, so the sensor only sees the room
+# NIGHT SHIFT: decided each time the lamp turns on (see check_night_shift)
 night_shift_active = False
-if brightness_mode == "night_shift":
-    time.sleep(0.25) # let the light sensor finish its first 100ms reading
-    try:
-        boot_lux = light_sensor.lux
-        night_shift_active = boot_lux < NIGHT_SHIFT_DARK_LUX
-        print(f"Night shift: {boot_lux}lux at boot, using {'night' if night_shift_active else 'day'} brightness")
-    except OSError as e:
-        print(f"Night shift: light sensor read failed, using day brightness: {e}")
+led_off_since = time.monotonic() # when the LED last went dark. the light sensor started at the same time
 
 
 #############
@@ -190,8 +235,8 @@ def get_temperature(): # returns None if the sensor can't be read
         except OSError as e:
             print(f"Temperature read failed: {e}")
             continue
-        # debugging
-        print(f"Temperature: {temperature}°C")
+        if print_temperature:
+            print(f"Temperature: {temperature}°C")
         return temperature
     return None
 
@@ -241,20 +286,39 @@ def handle_auto_brightness():
         user_brightness = Brightness(new_brightness)
         set_output_brightness(user_brightness)
 
+def check_night_shift(): # in night shift mode, decide day or night brightness from the room light. called just before the LED turns on
+    global night_shift_active
+    if brightness_mode != "night_shift":
+        return
+    # the sensor integrates over 100ms, so make sure the LED has been dark long enough that it only sees the room
+    wait = NIGHT_SHIFT_SETTLE - (time.monotonic() - led_off_since)
+    if wait > 0:
+        time.sleep(wait)
+    try:
+        lux = light_sensor.lux
+    except OSError as e:
+        night_shift_active = False
+        print(f"Night shift: light sensor read failed, using day brightness: {e}")
+        return
+    night_shift_active = lux < NIGHT_SHIFT_DARK_LUX
+    print(f"Night shift: {lux}lux at power on, using {'night' if night_shift_active else 'day'} brightness")
+
 def handle_power_button():
-    global _power, last_temp_check
+    global _power, last_temp_check, led_off_since
     power_button.update()
     
     if power_button.rose:
         if _power:
             print("Turning off")
             set_output_brightness(Brightness(0))
+            led_off_since = time.monotonic()
             _power = False
         else:
             temperature = get_temperature()
             if temperature is None or temperature >= MAX_TEMP:
                 print("Temperature too high or unreadable, not turning on the lamp")
                 return
+            check_night_shift()
             print("Turning on")
             update_power_limit(temperature) # apply the current limit before fading on, so a warm lamp never starts too bright
             set_output_brightness(user_brightness)
@@ -304,7 +368,7 @@ def update_power_limit(temperature): # sets POWER_OUTPUT_LIMIT from the temperat
     return False
 
 def check_temperature():
-    global _power, last_temp_check
+    global _power, last_temp_check, led_off_since
     
     # Only check temperature every X seconds
     if time.monotonic() - last_temp_check < temperature_sample_rate:
@@ -319,6 +383,7 @@ def check_temperature():
             # print(f"Temperature {temperature: }C >= MAX_TEMP. Turning off lamp.")
 
             set_output_brightness(Brightness(0))
+            led_off_since = time.monotonic()
             _power = False
         return
 

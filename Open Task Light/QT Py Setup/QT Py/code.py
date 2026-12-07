@@ -136,7 +136,7 @@ def lower_only_setting(name, default): # thermal limits can only get more conser
     if value is None:
         return default
     if value > default:
-        print(f"settings.toml: ignoring {name} = {value}, it can't be higher than {default} in code.py")
+        print(f"settings.toml: ignoring {name} = {value}, using {default}. Thermal limits can only be lowered, not raised above code.py")
         return default
     print(f"settings.toml: {name} = {value!r}")
     return value

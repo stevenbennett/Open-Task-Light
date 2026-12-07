@@ -574,7 +574,7 @@ def test_settings_toml_cannot_raise_thermal_limits():
     assert (g['HIGH_TEMP'], g['MAX_TEMP']) == (50, 56)
     # only the "ignoring" line, so the value never reads as accepted
     lines = [line for line in out.getvalue().splitlines() if 'OTL_MAX_TEMP' in line]
-    assert lines == ["settings.toml: ignoring OTL_MAX_TEMP = 90, it can't be higher than 56 in code.py"]
+    assert lines == ["settings.toml: ignoring OTL_MAX_TEMP = 90, using 56. Thermal limits can only be lowered, not raised above code.py"]
 
 
 def test_settings_toml_mistakes_stop_startup():

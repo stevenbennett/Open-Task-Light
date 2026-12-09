@@ -37,8 +37,6 @@ OTL_NIGHT_SHIFT_PERCENT = 40
   startup with the LED off, and the serial output says which setting to fix.
 - A thermal limit set higher than the value in `code.py` is ignored, with a
   message in the serial output.
-- `settings.toml` can also hold other CircuitPython settings, such as Wi-Fi
-  credentials. Only the `OTL_` settings above affect the lamp.
 
 ## Tests
 
